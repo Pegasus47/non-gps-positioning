@@ -2,21 +2,29 @@ const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+const { replay } = require('../dist/walk.js');
 const outputDir = path.resolve(process.env.TEST_OUTPUT_DIR || 'test-results');
 const url = process.env.TEST_URL || 'http://127.0.0.1:8080';
-async function feed(page, duration, {walk=false,alpha=0,beta=0,gamma=0}={}) {
- await page.evaluate(({walk,alpha,beta,gamma})=>{
+async function feed(page, duration, {walk=false,alpha=0,beta=0,gamma=0,amplitude=2.5,period=600}={}) {
+ await page.evaluate(({walk,alpha,beta,gamma,amplitude,period})=>{
   const start=performance.now();
   window.__sensorFeed=setInterval(()=>{
    const direction=new Event('deviceorientation');Object.assign(direction,{alpha,beta,gamma});window.dispatchEvent(direction);
-   const value=9.81+(walk?2.5*Math.sin(2*Math.PI*(performance.now()-start)/600):0);
-   const motion=new Event('devicemotion');Object.assign(motion,{accelerationIncludingGravity:{x:0,y:0,z:value},acceleration:null});window.dispatchEvent(motion);
+   const value=9.81+(walk?amplitude*Math.sin(2*Math.PI*(performance.now()-start)/period):0);
+   const motion=new Event('devicemotion');Object.assign(motion,{accelerationIncludingGravity:{x:0,y:0,z:value},acceleration:null,rotationRate:{alpha:1,beta:2,gamma:3}});window.dispatchEvent(motion);
   },20);
- },{walk,alpha,beta,gamma});
+ },{walk,alpha,beta,gamma,amplitude,period});
  await page.clock.runFor(duration);
  await page.evaluate(()=>clearInterval(window.__sensorFeed));
 }
-async function prepare(browser, permission='granted') {
+async function downloadRecording(page, id) {
+ const pending = page.waitForEvent('download');
+ await page.locator(id).click();
+ return JSON.parse(await fs.readFile(await (await pending).path(), 'utf8'));
+}
+const labUrl = new URL('lab.html', url).href;
+async function prepare(browser, permission='granted', target=labUrl) {
  const page=await browser.newPage({viewport:{width:1440,height:1000}});
  await page.addInitScript(result=>{
   for(const name of ['DeviceMotionEvent','DeviceOrientationEvent']) {
@@ -26,17 +34,69 @@ async function prepare(browser, permission='granted') {
   navigator.geolocation.getCurrentPosition=()=>{throw new Error('GPS must never be called');};
   navigator.geolocation.watchPosition=()=>{throw new Error('GPS must never be called');};
  },permission);
- await page.clock.install();await page.goto(url);return page;
+ await page.clock.install();await page.goto(target);return page;
 }
 (async()=>{
  await fs.mkdir(outputDir, { recursive: true });
  const browser=await chromium.launch({headless:true,...(process.env.CHROMIUM_PATH ? {executablePath:process.env.CHROMIUM_PATH} : {}),args:['--no-sandbox']});
+ const navigatorPage = await prepare(browser, 'granted', url);
+ const navErrors = [];
+ navigatorPage.on('pageerror', error => navErrors.push(error.message));
+ await navigatorPage.locator('#from option').first().waitFor({ state:'attached' });
+ assert.equal(await navigatorPage.locator('#from option').count(), 28);
+ await navigatorPage.locator('#to').selectOption('R01');
+ assert.ok(await navigatorPage.locator('#start').isDisabled());
+ await navigatorPage.locator('#to').selectOption('R28');
+ const navRoute = await navigatorPage.locator('#route-line').getAttribute('points');
+ assert.ok(navRoute.split(' ').length > 3);
+ await navigatorPage.locator('.settings summary').click();
+ await navigatorPage.locator('#detector').selectOption('baseline');
+ await navigatorPage.locator('#enable').click();
+ await feed(navigatorPage, 1400);
+ await navigatorPage.locator('#start').click();
+ const startPosition = await navigatorPage.locator('#pointer').getAttribute('transform');
+ await feed(navigatorPage, 1200);
+ assert.equal(await navigatorPage.locator('#pointer').getAttribute('transform'), startPosition);
+ assert.ok((await navigatorPage.locator('#plot').getAttribute('viewBox')).endsWith('24 24'));
+ assert.match(await navigatorPage.locator('#map-frame').getAttribute('transform'), /rotate\(-90 /);
+ const leg = async (alpha, steps) => {
+   await feed(navigatorPage, 800, {alpha});
+   await feed(navigatorPage, steps * 600, {alpha,walk:true});
+ };
+ await leg(0,2);
+ await leg(270,7);
+ const beforeReverse = Number.parseFloat(await navigatorPage.locator('#remaining').textContent());
+ await leg(90,2);
+ assert.match(await navigatorPage.locator('#guidance').textContent(), /Wrong direction/);
+ assert.ok(Number.parseFloat(await navigatorPage.locator('#remaining').textContent()) > beforeReverse);
+ await navigatorPage.locator('#show-raw').check();
+ assert.ok((await navigatorPage.locator('#raw-trace').getAttribute('points')).length > 10);
+ const trail = await navigatorPage.locator('#measured-trace').getAttribute('points');
+ await navigatorPage.locator('#pause').click();
+ await feed(navigatorPage, 1500, {alpha:270, walk:true});
+ assert.equal(await navigatorPage.locator('#measured-trace').getAttribute('points'),trail);
+ await navigatorPage.locator('#pause').click();
+ await leg(270,25);
+ await leg(0,48);
+ await leg(270,2);
+ assert.match(await navigatorPage.locator('#guidance').textContent(), /arrival at R28/);
+ assert.equal(await navigatorPage.locator('#remaining').textContent(), '0.0 m');
+ const navigationRecording = await downloadRecording(navigatorPage, '#export-recording');
+ const replayedWalk = replay(navigationRecording);
+ assert.ok(replayedWalk.progress.arrived);
+ assert.ok(replayedWalk.tracker.records.some(row => row.wrongDirection));
+ assert.ok(replayedWalk.tracker.records.some(row => Number.isFinite(row.rawMapX)));
+ await navigatorPage.setViewportSize({width:360,height:800});
+ assert.ok(await navigatorPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+ assert.deepEqual(navErrors, []);
+ await navigatorPage.close();
  const page=await prepare(browser);const errors=[];page.on('pageerror',e=>errors.push(e.message));
  assert.equal(await page.title(),'2D non-GPS positioning system');
  assert.equal(await page.getByRole('button',{name:'Find route'}).count(),0);
  assert.equal(await page.locator('.intro').count(),0);
  assert.ok(await page.locator('#start').isDisabled());
  await page.locator('.settings summary').click();await page.locator('#stride').fill('0.5');
+ await page.locator('#detector').selectOption('baseline');
  await page.locator('#enable').click();await feed(page,1400);
  assert.equal(await page.locator('#motion-status').textContent(),'live');assert.ok(await page.locator('#start').isEnabled());
  await page.locator('#start').click();assert.equal(await page.locator('#state-badge').textContent(),'TRACKING');
@@ -53,6 +113,10 @@ async function prepare(browser, permission='granted') {
  assert.ok((await page.locator('#coordinates').textContent()).includes('-6.0 / 8.0'));
  const downloadPromise=page.waitForEvent('download');await page.locator('#export').click();const download=await downloadPromise;
  const csv=await fs.readFile(await download.path(),'utf8');assert.ok(csv.includes('before_correction'));assert.ok(csv.includes('checkpoint'));assert.ok(csv.includes('step_length_m'));assert.ok(csv.includes('"3"'));
+ const baselineRecording = await downloadRecording(page, '#export-recording');
+ assert.equal(baselineRecording.detector, 'baseline');
+ assert.equal(replay(baselineRecording).tracker.steps, 22);
+ assert.deepEqual(replay(baselineRecording).measurements.map(row => row.error.toFixed(2)), ['3.00', '0.00']);
  await feed(page,1400,{alpha:90});await page.locator('#pause').click();await page.clock.runFor(2000);
  assert.equal(await page.locator('#status').textContent(),'Sensor readings stopped');assert.ok(await page.locator('#pause').isDisabled());
  await feed(page,1400,{alpha:90});await page.locator('#pause').click();
@@ -69,9 +133,51 @@ async function prepare(browser, permission='granted') {
  await page.locator('#reset').click();await page.locator('#confirm-reset').click();assert.equal(await page.locator('#steps').textContent(),'0');assert.equal(await page.locator('.measurement').count(),0);assert.ok(await page.locator('#export').isDisabled());
  await page.locator('#ab').fill('0');assert.ok(await page.locator('#start').isDisabled());await page.locator('#ab').fill('10');await page.locator('#bc').fill('5');assert.ok((await page.locator('#setup-note').textContent()).includes('B 10 m'));
  assert.deepEqual(errors,[]);await page.close();
+ const adaptive = await prepare(browser);
+ const adaptiveErrors = [];
+ adaptive.on('pageerror', error => adaptiveErrors.push(error.message));
+ assert.equal(await adaptive.locator('#detector').inputValue(), 'adaptive');
+ await adaptive.locator('#enable').click(); await feed(adaptive, 1400);
+ await adaptive.locator('#start').click(); await feed(adaptive, 7600, { walk: true, amplitude: .85, period: 950 });
+ await adaptive.locator('#manual-steps').fill('8');
+ await adaptive.locator('#check-b').click();
+ assert.equal(await adaptive.locator('#steps').textContent(), '8');
+ await adaptive.locator('#finish').click();
+ await adaptive.getByText('Recording saved on this device.', { exact: true }).waitFor();
+ const captured = await downloadRecording(adaptive, '#export-recording');
+ assert.equal(captured.events.at(-1).type, 'finish');
+ const motion = captured.events.find(event => event.type === 'motion' && event.rotationRate?.alpha === 1);
+ assert.equal(motion.accelerationIncludingGravity.z, 9.81);
+ assert.deepEqual(motion.rotationRate, { alpha: 1, beta: 2, gamma: 3 });
+ assert.ok(captured.events.some(event => event.type === 'orientation' && event.alpha === 0));
+ assert.equal(replay(captured).tracker.steps, 8);
+ assert.equal(replay(captured, { mode: 'baseline' }).tracker.steps, 0);
+ const replayPath = path.join(outputDir, 'synthetic-replay.json');
+ await fs.writeFile(replayPath, JSON.stringify(captured));
+ const comparison = JSON.parse(execFileSync(process.execPath, [path.join(__dirname, '../scripts/replay.cjs'), replayPath, '--details'], { encoding: 'utf8' }));
+ assert.equal(comparison.models.adaptive.checkpoints[0].stepError, 0);
+ assert.equal(comparison.models.baseline.checkpoints[0].stepError, -8);
+ assert.equal(comparison.models.adaptive.trace.length, 9);
+ await adaptive.reload();
+ await adaptive.locator('#saved-recordings option').first().waitFor({ state: 'attached' });
+ const saved = await downloadRecording(adaptive, '#export-saved');
+ assert.deepEqual(saved, captured);
+ await adaptive.locator('#enable').click(); await feed(adaptive, 1400);
+ await adaptive.locator('#start').click();
+ await adaptive.getByText('Recording and saving on this device…', { exact: true }).waitFor();
+ await adaptive.reload();
+ const partial = adaptive.locator('#saved-recordings option').filter({ hasText: 'partial' });
+ await partial.waitFor({ state: 'attached' });
+ await adaptive.locator('#saved-recordings').selectOption(await partial.getAttribute('value'));
+ const interrupted = await downloadRecording(adaptive, '#export-saved');
+ assert.notEqual(interrupted.id, captured.id);
+ assert.ok(interrupted.events.some(event => event.type === 'start'));
+ assert.ok(!interrupted.events.some(event => event.type === 'finish'));
+ assert.deepEqual(adaptiveErrors, []);
+ await adaptive.close();
  const denied=await prepare(browser,'denied');await denied.locator('#enable').click();assert.equal(await denied.locator('#status').textContent(),'Motion access was not granted');assert.ok(await denied.locator('#start').isDisabled());await denied.close();
  const noData=await prepare(browser);await noData.locator('#enable').click();await noData.clock.runFor(7500);assert.equal(await noData.locator('#status').textContent(),'No usable sensor data');assert.ok(await noData.locator('#start').isDisabled());assert.ok(await noData.locator('#enable').isEnabled());await noData.close();
- const unsupported=await browser.newPage();await unsupported.addInitScript(()=>{delete window.DeviceMotionEvent;delete window.DeviceOrientationEvent;});await unsupported.goto(url);await unsupported.locator('#enable').click();assert.equal(await unsupported.locator('#status').textContent(),'Phone sensors unavailable');await unsupported.close();
- console.log('PASS: synthetic sensor stream → stationary rejection, 10 detected steps, 3 m checkpoint error, explicit correction, left turn, C arrival; CSV; stale/tilt/hidden pauses; reset; validation; denied/missing/unsupported sensors; desktop and 390/360px layouts; no GPS or JS errors.');
+ const unsupported=await browser.newPage();await unsupported.addInitScript(()=>{delete window.DeviceMotionEvent;delete window.DeviceOrientationEvent;});await unsupported.goto(labUrl);await unsupported.locator('#enable').click();assert.equal(await unsupported.locator('#status').textContent(),'Phone sensors unavailable');await unsupported.close();
+ console.log('PASS: baseline and adaptive tracking, checkpoint/correction, CSV, raw replay, IndexedDB recovery after reload, sensor pauses, permissions, responsive layouts, and no GPS calls or JS errors.');
  await browser.close();
 })().catch(error=>{console.error(error);process.exit(1)});

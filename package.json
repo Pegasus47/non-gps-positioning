@@ -4,7 +4,8 @@
   "private": true,
   "description": "Experimental smartphone pedestrian dead reckoning with checkpoint measurements",
   "scripts": {
-    "test": "node --test tests/engine.test.cjs",
+    "test": "node --test tests/*.test.cjs",
+    "replay": "node scripts/replay.cjs",
     "test:browser": "node tests/browser.cjs"
   },
   "devDependencies": {

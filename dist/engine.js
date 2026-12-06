@@ -10,6 +10,44 @@
   function magnitude(vector) {
     return vector && [vector.x, vector.y, vector.z].every(finite) ? Math.hypot(vector.x, vector.y, vector.z) : null;
   }
+  const smoothFactor = (dt, timeConstant) => 1 - Math.exp(-dt / timeConstant);
+
+  class VerticalAcceleration {
+    constructor() { this.reset(); }
+
+    reset() { this.gravity = null; this.lastTime = null; }
+
+    sample(total, linear, time) {
+      const totalMagnitude = magnitude(total);
+      const linearMagnitude = magnitude(linear);
+      if (totalMagnitude === null) {
+        this.reset();
+        return linearMagnitude === null ? null : { value: linearMagnitude, source: 'linear magnitude' };
+      }
+
+      // When both vectors are available, their difference is the browser's gravity estimate.
+      const gravity = linearMagnitude === null ? total : {
+        x: total.x - linear.x, y: total.y - linear.y, z: total.z - linear.z
+      };
+      const strength = magnitude(gravity);
+      if (strength < 3 && (!this.gravity || time - this.lastTime > 500)) {
+        this.reset();
+        return { value: totalMagnitude, source: 'gravity magnitude' };
+      }
+      if (!this.gravity || time - this.lastTime > 500 || time < this.lastTime) {
+        this.gravity = { ...gravity };
+      } else if (strength >= 3) {
+        const weight = smoothFactor(time - this.lastTime, linearMagnitude === null ? 650 : 140);
+        for (const axis of ['x', 'y', 'z']) this.gravity[axis] += weight * (gravity[axis] - this.gravity[axis]);
+      }
+      this.lastTime = time;
+      const norm = magnitude(this.gravity);
+      if (norm < 3) return { value: totalMagnitude, source: 'gravity magnitude' };
+      const input = linearMagnitude === null ? total : linear;
+      const value = (input.x * this.gravity.x + input.y * this.gravity.y + input.z * this.gravity.z) / norm;
+      return { value, source: linearMagnitude === null ? 'vertical incl. gravity' : 'vertical linear' };
+    }
+  }
   function orientation(event) {
     // Fixed portrait grip, phone flat: alpha increases counterclockwise; heading increases clockwise.
     if (![event.beta, event.gamma].every(finite)) return null;
@@ -49,6 +87,75 @@
       return false;
     }
   }
+
+  class AdaptiveStepDetector {
+    constructor(threshold = 1.1) { this.threshold = threshold; this.reset(); }
+
+    reset() {
+      this.started = this.lastTime = null;
+      this.baseline = this.filtered = this.noise = 0;
+      this.rearm();
+    }
+
+    rearm() {
+      this.peak = this.previous = null;
+      this.walking = false;
+      this.armed = true;
+    }
+
+    sample(value, time) {
+      if (!finite(value) || !finite(time)) return null;
+      if (this.lastTime === null || time - this.lastTime > 500 || time <= this.lastTime) {
+        this.reset(); this.started = this.lastTime = time; this.baseline = value;
+        return null;
+      }
+      const dt = time - this.lastTime;
+      this.lastTime = time;
+      this.baseline += smoothFactor(dt, 700) * (value - this.baseline);
+      this.filtered += smoothFactor(dt, 45) * (value - this.baseline - this.filtered);
+
+      const floor = this.threshold * .48;
+      const recentCandidate = this.previous && time - this.previous.t <= 1350;
+      if (!recentCandidate && !this.peak && Math.abs(this.filtered) < floor) {
+        this.noise += smoothFactor(dt, 850) * (Math.abs(this.filtered) - this.noise);
+      }
+      if (time - this.started < 700) return null;
+      const gate = Math.max(floor, 3 * this.noise);
+      if (this.filtered <= 0) this.armed = true;
+      if (this.armed && this.filtered > gate && !this.peak) {
+        this.peak = { t: time, value: this.filtered, start: time, gate };
+        this.armed = false;
+      }
+      if (!this.peak) return null;
+      if (this.filtered > this.peak.value) {
+        this.peak.t = time;
+        this.peak.value = this.filtered;
+      }
+      const duration = time - this.peak.start;
+      if (duration > 600 || this.peak.value > 12) {
+        this.rearm();
+        this.armed = false;
+        return null;
+      }
+      if (this.filtered > -Math.max(.16, this.peak.gate * .33)) return null;
+      const { t, value: peak } = this.peak;
+      this.peak = null;
+      if (duration < 90) return null;
+
+      const candidate = { t, peak };
+      const interval = this.previous ? t - this.previous.t : Infinity;
+      const previous = this.previous;
+      this.previous = candidate;
+      if (interval < 285 || interval > 1350) {
+        this.walking = false;
+        return null;
+      }
+      // Confirm the first pair together, then accept each candidate in the walking cadence range.
+      const steps = this.walking ? [candidate] : [previous, candidate];
+      this.walking = true;
+      return steps;
+    }
+  }
   class Tracker {
     constructor(stride = .7) { this.stride = stride; this.reset(); }
     reset() { this.position = { x: 0, y: 0 }; this.steps = 0; this.walked = 0; this.trace = [{ x: 0, y: 0 }]; this.records = []; }
@@ -71,7 +178,7 @@
       this.record('correction', name, time);
     }
   }
-  const api = { wrap, circularMean, magnitude, orientation, distance, StepDetector, Tracker };
+  const api = { wrap, circularMean, magnitude, orientation, distance, VerticalAcceleration, StepDetector, AdaptiveStepDetector, Tracker };
   if (typeof module !== 'undefined') module.exports = api;
   else root.Positioning = api;
 })(globalThis);
